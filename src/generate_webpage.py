@@ -30,6 +30,35 @@ def load_all_places(places_path: str) -> list:
     return places
 
 
+MONTHS = [
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+]
+
+
+def parse_month(value: str):
+    """Parse a 'MM/YYYY' marker, or return None."""
+    match = re.fullmatch(r'\s*(\d{1,2})/(\d{4})\s*', value or '')
+    if not match:
+        return None
+    month, year = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return month, year
+
+
+def format_period(start: str, end: str) -> str:
+    """Render a MM/YYYY range in French: 'août 1914', 'août – septembre 1914'."""
+    first, last = parse_month(start), parse_month(end)
+    if not first:
+        return start or ""
+    if not last or first == last:
+        return f"{MONTHS[first[0] - 1]} {first[1]}"
+    if first[1] == last[1]:
+        return f"{MONTHS[first[0] - 1]} – {MONTHS[last[0] - 1]} {first[1]}"
+    return f"{MONTHS[first[0] - 1]} {first[1]} – {MONTHS[last[0] - 1]} {last[1]}"
+
+
 def prepare_chunks_for_template(chunks: list) -> list:
     """
     Prepare chunks for the template.
@@ -51,14 +80,7 @@ def prepare_chunks_for_template(chunks: list) -> list:
             })
 
         # Format date for header
-        date_display = ""
-        if chunk.get('date_start') and chunk.get('date_end'):
-            if chunk['date_start'] == chunk['date_end']:
-                date_display = chunk['date_start']
-            else:
-                date_display = f"{chunk['date_start']} - {chunk['date_end']}"
-        elif chunk.get('date_start'):
-            date_display = chunk['date_start']
+        date_display = format_period(chunk.get('date_start'), chunk.get('date_end'))
 
         template_chunks.append({
             'chapter_number': chunk['chapter'],
