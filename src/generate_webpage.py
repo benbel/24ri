@@ -30,6 +30,70 @@ def load_all_places(places_path: str) -> list:
     return places
 
 
+# Les titres de chapitre sont en capitales dans la source. Le passage en bas de
+# casse ne peut pas être automatique (« LA MARNE » donnerait « La marne »), d'où
+# cette table. Toute entrée manquante est signalée à la génération.
+CHAPTER_TITLES = {
+    "DE SON ORIGINE A 1914": "De son origine à 1914",
+    "LE DÉPART": "Le départ",
+    "CHARLEROI": "Charleroi",
+    "LA RETRAITE": "La retraite",
+    "LA MARNE": "La Marne",
+    "AISNE (guerre de positions)": "Aisne (guerre de positions)",
+    "ARTOIS": "Artois",
+    "SECTEURS DE LA SOMME": "Secteurs de la Somme",
+    "SOISSONAIS": "Soissonais",
+    "VERDUN": "Verdun",
+    "CHEMIN DES DAMES": "Chemin des Dames",
+    "SAINT-QUENTIN": "Saint-Quentin",
+    "TAHURE": "Tahure",
+    "L'ARONDE ET LE MATZ": "L'Aronde et le Matz",
+    "VESLE ET AISNE": "Vesle et Aisne",
+    "SISSONNE": "Sissonne",
+    "ARMISTICE - OCCUPATION - RETOUR": "Armistice - occupation - retour",
+}
+
+
+def format_chapter_title(title: str) -> str:
+    """Return the cased form of a chapter title, warning about unknown ones."""
+    title = (title or "").strip()
+    if title in CHAPTER_TITLES:
+        return CHAPTER_TITLES[title]
+    if title and title == title.upper():
+        print(f"  ! Titre de chapitre absent de CHAPTER_TITLES : {title!r}")
+        return title.capitalize()
+    return title
+
+
+MONTHS = [
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+]
+
+
+def parse_month(value: str):
+    """Parse a 'MM/YYYY' marker, or return None."""
+    match = re.fullmatch(r'\s*(\d{1,2})/(\d{4})\s*', value or '')
+    if not match:
+        return None
+    month, year = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return month, year
+
+
+def format_period(start: str, end: str) -> str:
+    """Render a MM/YYYY range in French: 'août 1914', 'août – septembre 1914'."""
+    first, last = parse_month(start), parse_month(end)
+    if not first:
+        return start or ""
+    if not last or first == last:
+        return f"{MONTHS[first[0] - 1]} {first[1]}"
+    if first[1] == last[1]:
+        return f"{MONTHS[first[0] - 1]} – {MONTHS[last[0] - 1]} {first[1]}"
+    return f"{MONTHS[first[0] - 1]} {first[1]} – {MONTHS[last[0] - 1]} {last[1]}"
+
+
 def prepare_chunks_for_template(chunks: list) -> list:
     """
     Prepare chunks for the template.
@@ -51,18 +115,11 @@ def prepare_chunks_for_template(chunks: list) -> list:
             })
 
         # Format date for header
-        date_display = ""
-        if chunk.get('date_start') and chunk.get('date_end'):
-            if chunk['date_start'] == chunk['date_end']:
-                date_display = chunk['date_start']
-            else:
-                date_display = f"{chunk['date_start']} - {chunk['date_end']}"
-        elif chunk.get('date_start'):
-            date_display = chunk['date_start']
+        date_display = format_period(chunk.get('date_start'), chunk.get('date_end'))
 
         template_chunks.append({
             'chapter_number': chunk['chapter'],
-            'chapter_title': chunk['chapter_title'],
+            'chapter_title': format_chapter_title(chunk['chapter_title']),
             'text': chunk['text'],
             'date': date_display,
             'dates': chunk.get('dates', []),
