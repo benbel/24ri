@@ -189,6 +189,43 @@
         const VIEW_DEBOUNCE = 90;   // ms : absorbe les navigations en rafale
         const PAN_DURATION = 0.6;   // s  : une seule animation, pas de chorégraphie
 
+        // Les deux fonds partagent le même découpage (Web Mercator, tuiles de
+        // 256 px). Leurs gabarits d'URL servent donc aussi au préchargement.
+        const TILE_SIZE = 256;
+        const TILE_LAYERS = [
+            {
+                // Fond neutre : assure la continuité hors de l'emprise de
+                // l'Etat-Major (Belgique...)
+                url: 'https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png',
+                options: {
+                    subdomains: 'abcd',
+                    maxZoom: MAX_ZOOM,
+                    opacity: 0.75,
+                    updateWhenZooming: false,
+                    updateWhenIdle: true,
+                    keepBuffer: 3,
+                    attribution: '&copy; OpenStreetMap, &copy; CARTO'
+                }
+            },
+            {
+                // IGN Carte de l'Etat-Major (WMTS)
+                url: 'https://data.geopf.fr/wmts?' +
+                    'SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
+                    '&LAYER=GEOGRAPHICALGRIDSYSTEMS.ETATMAJOR40' +
+                    '&STYLE=normal' +
+                    '&FORMAT=image/jpeg' +
+                    '&TILEMATRIXSET=PM' +
+                    '&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}',
+                options: {
+                    maxZoom: MAX_ZOOM,
+                    updateWhenZooming: false,  // pas de requêtes pendant l'animation
+                    updateWhenIdle: true,      // les tuiles ne partent qu'une fois la vue stabilisée
+                    keepBuffer: 3,
+                    attribution: 'IGN — Carte de l’état-major (1820-1866)'
+                }
+            }
+        ];
+
         const STYLE_IDLE = {
             radius: 2, stroke: false,
             fillColor: '#000', fillOpacity: 1, interactive: false
@@ -222,31 +259,7 @@
 
             L.control.zoom({ position: 'bottomright' }).addTo(map);
 
-            // Fond neutre : assure la continuité hors de l'emprise de l'Etat-Major (Belgique...)
-            L.tileLayer('https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png', {
-                subdomains: 'abcd',
-                maxZoom: MAX_ZOOM,
-                opacity: 0.75,
-                updateWhenZooming: false,
-                updateWhenIdle: true,
-                keepBuffer: 3,
-                attribution: '&copy; OpenStreetMap, &copy; CARTO'
-            }).addTo(map);
-
-            // IGN Carte de l'Etat-Major (WMTS)
-            L.tileLayer('https://data.geopf.fr/wmts?' +
-                'SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
-                '&LAYER=GEOGRAPHICALGRIDSYSTEMS.ETATMAJOR40' +
-                '&STYLE=normal' +
-                '&FORMAT=image/jpeg' +
-                '&TILEMATRIXSET=PM' +
-                '&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}', {
-                maxZoom: MAX_ZOOM,
-                updateWhenZooming: false,  // pas de requêtes pendant l'animation
-                updateWhenIdle: true,      // les tuiles ne partent qu'une fois la vue stabilisée
-                keepBuffer: 3,
-                attribution: 'IGN — Carte de l’état-major (1820-1866)'
-            }).addTo(map);
+            TILE_LAYERS.forEach(spec => L.tileLayer(spec.url, spec.options).addTo(map));
 
             map.on('zoomstart', () => { zoomAnimating = true; });
             map.on('zoomend', () => { zoomAnimating = false; flushView(); });
@@ -285,11 +298,12 @@
             map.setView(target.center, target.zoom, { animate: true, duration: PAN_DURATION });
         }
 
-        function viewFor(points) {
+        // fromZoom : l'échelle en vigueur au moment du déplacement. Le
+        // préchargement s'en sert pour simuler des navigations à venir.
+        function viewFor(points, fromZoom) {
             if (points.length === 1) {
-                const z = map.getZoom();
                 // On garde l'échelle de lecture courante si elle est déjà pertinente
-                const zoom = (z >= 9 && z <= MAX_FIT_ZOOM) ? z : SINGLE_PLACE_ZOOM;
+                const zoom = (fromZoom >= 9 && fromZoom <= MAX_FIT_ZOOM) ? fromZoom : SINGLE_PLACE_ZOOM;
                 return { center: points[0], zoom };
             }
             const bounds = L.latLngBounds(points);
@@ -373,16 +387,26 @@
             labelFrame = requestAnimationFrame(() => { labelFrame = null; layoutLabels(); });
         }
 
-        function updateMap(chunk) {
-            const wanted = new Map();
+        // Les lieux d'une séquence qui ont des coordonnées, dédoublonnés et dans
+        // l'ordre d'apparition dans le texte.
+        function locatedPlaces(chunk) {
+            const found = new Map();
             (chunk.places || []).forEach(p => {
                 const g = p.geocoded;
                 if (!g || typeof g.latitude !== 'number' || typeof g.longitude !== 'number') return;
                 const k = key(g.latitude, g.longitude);
-                if (!wanted.has(k)) {
-                    wanted.set(k, { lat: g.latitude, lon: g.longitude, name: p.display_name || p.text });
+                if (!found.has(k)) {
+                    found.set(k, { lat: g.latitude, lon: g.longitude, name: p.display_name || p.text });
                 }
             });
+            return found;
+        }
+
+        const pointsOf = (chunk) =>
+            Array.from(locatedPlaces(chunk).values(), info => [info.lat, info.lon]);
+
+        function updateMap(chunk) {
+            const wanted = locatedPlaces(chunk);
 
             // On ne retouche que les marqueurs dont l'état change (au lieu des 200+)
             activeKeys.forEach(k => {
@@ -420,9 +444,142 @@
             if (viewTimer) clearTimeout(viewTimer);
             viewTimer = setTimeout(() => {
                 viewTimer = null;
-                const target = viewFor(points);
+                const target = viewFor(points, map.getZoom());
                 requestView(target.center, target.zoom);
             }, VIEW_DEBOUNCE);
+        }
+
+        // --- Préchargement des tuiles ------------------------------------------
+        //
+        // Les fonds ne demandent leurs tuiles qu'une fois la vue stabilisée : on
+        // arrive donc sur une zone vierge et on attend le réseau. On demande à
+        // l'avance les tuiles des séquences voisines pour que le navigateur les
+        // serve depuis son cache quand la carte s'y déplacera vraiment.
+
+        const PREFETCH_AHEAD = 2;         // nombre de séquences suivantes préchargées
+        const PREFETCH_MARGIN = 1;        // tuiles de marge autour de la vue devinée
+        const PREFETCH_PARALLEL = 4;      // requêtes simultanées : on reste en fond
+        const PREFETCH_DELAY = PAN_DURATION * 1000 + 250;   // ms : après le déplacement
+        const PREFETCH_MEMO = 3000;       // borne du mémo d'URL déjà demandées
+
+        const prefetched = new Set();     // URL déjà demandées, pour ne pas répéter
+        const prefetchQueue = [];
+        const prefetchLoading = new Set();   // garde les Image en vie jusqu'au bout
+        let prefetchTimer = null;
+
+        // Reproduit la substitution de Leaflet ({s}, {z}, {x}, {y}, {r}) : l'URL
+        // préchargée doit être exactement celle que demandera la couche.
+        function tileUrl(spec, x, y, z) {
+            const subdomains = spec.options.subdomains;
+            return L.Util.template(spec.url, L.Util.extend({
+                s: subdomains ? subdomains[Math.abs(x + y) % subdomains.length] : '',
+                x: x, y: y, z: z,
+                r: L.Browser.retina ? '@2x' : ''
+            }, spec.options));
+        }
+
+        // Les tuiles que couvrirait la fenêtre courante, centrée sur `view`,
+        // les plus proches du centre d'abord.
+        function tilesForView(view, margin) {
+            const half = map.getSize().divideBy(2);
+            const center = map.project(L.latLng(view.center), view.zoom);
+            const min = center.subtract(half).divideBy(TILE_SIZE).floor();
+            const max = center.add(half).divideBy(TILE_SIZE).floor();
+            const world = Math.pow(2, view.zoom);
+            const middle = center.divideBy(TILE_SIZE);
+
+            const coords = [];
+            for (let y = min.y - margin; y <= max.y + margin; y++) {
+                if (y < 0 || y >= world) continue;    // au-delà des pôles : pas de tuile
+                for (let x = min.x - margin; x <= max.x + margin; x++) {
+                    coords.push({
+                        x: ((x % world) + world) % world,   // le monde se répète en longitude
+                        y: y,
+                        d: Math.abs(x - middle.x) + Math.abs(y - middle.y)
+                    });
+                }
+            }
+            coords.sort((a, b) => a.d - b.d);
+
+            const urls = [];
+            coords.forEach(c => TILE_LAYERS.forEach(spec => {
+                if (view.zoom <= spec.options.maxZoom) urls.push(tileUrl(spec, c.x, c.y, view.zoom));
+            }));
+            return urls;
+        }
+
+        function pumpPrefetch() {
+            while (prefetchLoading.size < PREFETCH_PARALLEL && prefetchQueue.length) {
+                const image = new Image();
+                prefetchLoading.add(image);
+                image.decoding = 'async';
+                image.fetchPriority = 'low';   // jamais devant les tuiles visibles
+                image.onload = image.onerror = () => {
+                    prefetchLoading.delete(image);
+                    pumpPrefetch();
+                };
+                image.src = prefetchQueue.shift();
+            }
+        }
+
+        function queuePrefetch(urls) {
+            urls.forEach(url => {
+                if (prefetched.has(url)) return;
+                prefetched.add(url);
+                prefetchQueue.push(url);
+            });
+            if (prefetched.size > PREFETCH_MEMO) {
+                // Le cache du navigateur prend le relais : on repart d'un mémo neuf
+                prefetched.clear();
+                prefetchQueue.forEach(url => prefetched.add(url));
+            }
+            pumpPrefetch();
+        }
+
+        // Une navigation change les cibles : ce qui n'est pas encore parti ne
+        // vaut plus la peine (les requêtes en cours, elles, vont au bout).
+        function dropPendingPrefetch() {
+            prefetchQueue.forEach(url => prefetched.delete(url));
+            prefetchQueue.length = 0;
+        }
+
+        // Rejoue la logique de navigation pour deviner où la carte ira. Le zoom
+        // d'une séquence dépend de celui de la précédente : on enchaîne.
+        function upcomingViews(index) {
+            const views = [];
+            let state = { center: map.getCenter(), zoom: map.getZoom() };
+
+            for (let i = index + 1; i <= index + PREFETCH_AHEAD && i < chunks.length; i++) {
+                const points = pointsOf(chunks[i]);
+                if (points.length) state = viewFor(points, state.zoom);   // sinon la carte ne bouge pas
+                views.push(state);
+            }
+
+            if (index > 0) {   // le retour en arrière repart de la vue courante
+                const points = pointsOf(chunks[index - 1]);
+                if (points.length) views.push(viewFor(points, map.getZoom()));
+            }
+
+            return views;
+        }
+
+        function prefetchAround(index) {
+            const here = { center: map.getCenter(), zoom: map.getZoom() };
+            upcomingViews(index).forEach(view => {
+                // La vue courante est déjà chargée par les couches elles-mêmes
+                if (view.zoom === here.zoom && L.latLng(view.center).distanceTo(here.center) < 250) return;
+                queuePrefetch(tilesForView(view, PREFETCH_MARGIN));
+            });
+        }
+
+        // On attend la fin du déplacement : les tuiles visibles passent d'abord.
+        function schedulePrefetch(index) {
+            if (prefetchTimer) clearTimeout(prefetchTimer);
+            dropPendingPrefetch();
+            prefetchTimer = setTimeout(() => {
+                prefetchTimer = null;
+                if (map) prefetchAround(index);
+            }, PREFETCH_DELAY);
         }
 
         // --- Texte -------------------------------------------------------------
@@ -496,6 +653,7 @@
 
             renderText(chunk);
             updateMap(chunk);
+            schedulePrefetch(index);
         }
 
         const next = () => showChunk(currentIndex + 1);
